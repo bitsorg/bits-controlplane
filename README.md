@@ -46,6 +46,26 @@ runs from many goroutines, so it must be fast, non-blocking and must not panic. 
 into a topic with `ValidateNodeID`: a `+` or `#` in one would widen the prefix
 the rule compares against.
 
+
+## Session retention
+
+An MQTT 3.1.1 client that connects with `CleanSession=0` keeps its session when
+its socket goes: its client id, its subscriptions and its queued QoS 1 messages
+survive, and `--session-expiry` seconds later the broker drops all three. The
+default is 900. Mochi's own default is `MaxUint32`, under which nothing is ever
+dropped — a host that disappears holds its id for the life of the process, no
+other node can use it, and the queue behind it is never freed.
+
+The clock starts when the broker notices the socket is gone, so for a host that
+vanishes without closing, add about 1.5 of its keepalive intervals. The value is
+read live but is not safe to write while the broker runs, so changing it means
+restarting bits-messenger — which drops every session anyway, since none is
+written to disk. `0` is accepted and keeps nothing.
+
+For MQTT 5 it is a ceiling rather than a default: a client that asks for longer
+is clamped to it and told so in its CONNACK, and one that asks for nothing at
+all keeps no session in the first place. Every cvmfs-bits client is 3.1.1 today.
+
 ## Running the messenger
 
     bits-messenger --site cern \

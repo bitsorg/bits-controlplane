@@ -14,10 +14,12 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 
 	"github.com/bitsorg/bits-controlplane/controlplane"
@@ -27,6 +29,15 @@ import (
 // masterNode is bits-admin's control-plane identity: the one the ACL privileges,
 // the administrator of the control endpoints, and the one nobody may enrol as.
 const masterNode = "bits-admin"
+
+// defaultSessionExpiry is how long a session outlives its socket, in seconds.
+// Long enough for a host to restart and resume its subscriptions and queued
+// messages, short enough that one which is not coming back gives up its client
+// id, and its queue, within the quarter hour. It covers the host restarting,
+// not this service: no session survives a messenger restart, since none is
+// written down. The clock starts when the broker notices the socket is gone,
+// which for a host that vanishes without closing is about 1.5 keepalives later.
+const defaultSessionExpiry = 900
 
 // collectorNode is the name vmreceiver is expected to enrol under. It is not a
 // default: naming a collector grants cross-host metrics reads, and it would
@@ -40,6 +51,22 @@ func env(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// envUint reads a non-negative integer from the environment, falling back to def
+// when it is unset. A value that is set but unusable is an error rather than a
+// silent fallback: every other setting here goes through flag, which refuses a
+// bad value, and this is the one that would otherwise be ignored.
+func envUint(name string, def uint64) (uint64, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q: not a non-negative number", name, v)
+	}
+	return n, nil
 }
 
 func main() {
@@ -60,19 +87,27 @@ func main() {
 	collector := flag.String("collector", env("BITS_MESSENGER_COLLECTOR", ""),
 		"Control-plane identity of vmreceiver, conventionally "+collectorNode+". "+
 			"Unset leaves the cross-host metrics filter closed to everyone")
+	expiryDefault, err := envUint("BITS_MESSENGER_SESSION_EXPIRY", defaultSessionExpiry)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	sessionExpiry := flag.Uint64("session-expiry", expiryDefault,
+		"Seconds a disconnected session is kept, with its client id and queued "+
+			"messages; 0 drops every one of them at once")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	if err := run(*site, *wsAddr, *tlsCert, *tlsKey, *controlAddr, *tokensPath, *revokedPath,
-		*master, *collector, log); err != nil {
+		*master, *collector, *sessionExpiry, log); err != nil {
 		log.Error("bits-messenger", "error", err)
 		os.Exit(1)
 	}
 }
 
 func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, master, collector string,
-	log *slog.Logger) error {
+	sessionExpiry uint64, log *slog.Logger) error {
 
 	// The site id goes into every topic, so it has to be a legal segment. It is
 	// refused rather than defaulted: a default would put a testbed and the
@@ -88,6 +123,11 @@ func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, ma
 	}
 	if err := controlplane.ValidateNodeID(master); err != nil {
 		return fmt.Errorf("master node id: %w", err)
+	}
+	// The broker's field is 32 bits wide; a wider value would wrap, and 2^32
+	// itself would wrap to zero, which keeps no session at all.
+	if sessionExpiry > math.MaxUint32 {
+		return fmt.Errorf("session expiry %d is out of range (max %d)", sessionExpiry, uint32(math.MaxUint32))
 	}
 	// The collector is optional: with none, no node may read across hosts. With
 	// one, it must not be the master, which would give the metrics path
@@ -143,7 +183,7 @@ func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, ma
 	} else if cerr := l.Close(); cerr != nil {
 		return fmt.Errorf("probing %s: %w", wsAddr, cerr)
 	}
-	closeBroker, srv, err := controlplane.StartBroker(wsAddr, tlsCfg, hook, log)
+	closeBroker, srv, err := controlplane.StartBroker(wsAddr, tlsCfg, hook, uint32(sessionExpiry), log)
 	if err != nil {
 		return fmt.Errorf("starting the broker: %w", err)
 	}

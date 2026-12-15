@@ -23,8 +23,21 @@ import (
 //
 // With no authHook the listener is allow-all (dev/testbed); production passes a
 // token-auth hook. Caller must call the returned func on shutdown.
-func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, log *slog.Logger) (func(), *mqttbroker.Server, error) {
-	server := mqttbroker.New(&mqttbroker.Options{InlineClient: false})
+//
+// sessionExpiry is how many seconds a session outlives its socket. Mochi's own
+// default is MaxUint32, under which nothing is ever expired: a dropped session
+// keeps its client id, its subscriptions and its queued messages for the life of
+// the process, and OnClientExpired never fires. It is a ceiling too — a v5
+// client asking for longer is clamped to it.
+func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, sessionExpiry uint32,
+	log *slog.Logger) (func(), *mqttbroker.Server, error) {
+	caps := mqttbroker.NewDefaultServerCapabilities()
+	caps.MaximumSessionExpiryInterval = sessionExpiry
+	// Give the broker our logger, or it writes its own lines to stdout while the
+	// service writes to stderr.
+	server := mqttbroker.New(&mqttbroker.Options{
+		InlineClient: false, Capabilities: caps, Logger: log,
+	})
 	if authHook != nil {
 		if err := server.AddHook(authHook, nil); err != nil {
 			return nil, nil, err
@@ -33,6 +46,9 @@ func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, log *slo
 		if err := server.AddHook(new(auth.AllowHook), nil); err != nil {
 			return nil, nil, err
 		}
+	}
+	if err := server.AddHook(&expirySweep{srv: server}, nil); err != nil {
+		return nil, nil, err
 	}
 	ws := listeners.NewWebsocket(listeners.Config{ID: "cp-ws", Address: wsAddr, TLSConfig: tlsCfg})
 	if err := server.AddListener(ws); err != nil {
@@ -47,6 +63,28 @@ func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, log *slo
 	if tlsCfg != nil {
 		scheme = "wss"
 	}
-	log.Info("embedded MQTT broker started", "transport", scheme, "ws_addr", wsAddr)
+	log.Info("embedded MQTT broker started", "transport", scheme, "ws_addr", wsAddr,
+		"session_expiry_s", sessionExpiry)
 	return func() { _ = server.Close() }, server, nil
+}
+
+// expirySweep finishes what the broker's own session expiry leaves undone. Its
+// sweep deletes the session but, unlike the ordinary teardown, never
+// unsubscribes it or clears its inflight queue — so a kept session's filters
+// would sit in the topic index for the life of the process, still matching for
+// whoever next holds that client id, and two of the server's counters would
+// drift. Nothing is reachable through them (every delivery is re-authorized
+// against the reader's own identity), but nothing frees them either.
+type expirySweep struct {
+	mqttbroker.HookBase
+	srv *mqttbroker.Server
+}
+
+func (h *expirySweep) ID() string { return "cvmfs-control-expiry-sweep" }
+
+func (h *expirySweep) Provides(b byte) bool { return b == mqttbroker.OnClientExpired }
+
+func (h *expirySweep) OnClientExpired(cl *mqttbroker.Client) {
+	h.srv.UnsubscribeClient(cl)
+	cl.ClearInflights()
 }
