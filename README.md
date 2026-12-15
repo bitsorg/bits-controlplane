@@ -28,14 +28,21 @@ the entire authorization decision. Two exist today.
 
 - **bits-messenger** (`cmd/bits-messenger/acl.go`): the master may do anything;
   a host may read only under `bits/control/<site>/host/<its id>/` and write only
-  its own `state` and `reply/…`.
+  its own `state`, `metrics` and `reply/…`; the collector may read every host's
+  `metrics`, by the `bits/control/<site>/host/+/metrics` filter and by each
+  concrete topic it is delivered, and may write nothing anywhere — a last will
+  included, so it connects without one. `--collector` names it and has no
+  default, since naming one grants cross-host reads; unset, that filter is
+  closed to everyone.
 - **cvmfs-prepub** (in that repository): the publisher may do anything; a
   receiver may subscribe freely but publish only to its own presence topic.
 
-A rule runs on every publish and subscribe, and once per CONNECT that declares
-a last will — a will the rule refuses rejects the connection, since the broker
-publishes a will without consulting the rule. It runs from many goroutines, so
-it must be fast, non-blocking and must not panic. Validate any identifier you interpolate
+A rule runs on every publish, on every subscribe with the filter, on every
+delivery to a subscriber with the concrete topic name, and once per CONNECT that
+declares a last will — a will the rule refuses rejects the connection, since the
+broker publishes a will without consulting the rule. A rule that authorizes a
+filter but not the topics it matches subscribes fine and receives nothing. It
+runs from many goroutines, so it must be fast, non-blocking and must not panic. Validate any identifier you interpolate
 into a topic with `ValidateNodeID`: a `+` or `#` in one would widen the prefix
 the rule compares against.
 

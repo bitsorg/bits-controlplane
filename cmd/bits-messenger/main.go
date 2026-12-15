@@ -28,6 +28,13 @@ import (
 // the administrator of the control endpoints, and the one nobody may enrol as.
 const masterNode = "bits-admin"
 
+// collectorNode is the name vmreceiver is expected to enrol under. It is not a
+// default: naming a collector grants cross-host metrics reads, and it would
+// silently demote a host that already answers to this name, so --collector has
+// to be given. The collector may write nothing, a last will included, so it
+// connects without one.
+const collectorNode = "vmreceiver"
+
 func env(name, def string) string {
 	if v := os.Getenv(name); v != "" {
 		return v
@@ -50,17 +57,21 @@ func main() {
 		"Where the revocation denylist is kept")
 	master := flag.String("master", env("BITS_MESSENGER_MASTER", masterNode),
 		"Control-plane identity of bits-admin")
+	collector := flag.String("collector", env("BITS_MESSENGER_COLLECTOR", ""),
+		"Control-plane identity of vmreceiver, conventionally "+collectorNode+". "+
+			"Unset leaves the cross-host metrics filter closed to everyone")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	if err := run(*site, *wsAddr, *tlsCert, *tlsKey, *controlAddr, *tokensPath, *revokedPath, *master, log); err != nil {
+	if err := run(*site, *wsAddr, *tlsCert, *tlsKey, *controlAddr, *tokensPath, *revokedPath,
+		*master, *collector, log); err != nil {
 		log.Error("bits-messenger", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, master string,
+func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, master, collector string,
 	log *slog.Logger) error {
 
 	// The site id goes into every topic, so it has to be a legal segment. It is
@@ -77,6 +88,17 @@ func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, ma
 	}
 	if err := controlplane.ValidateNodeID(master); err != nil {
 		return fmt.Errorf("master node id: %w", err)
+	}
+	// The collector is optional: with none, no node may read across hosts. With
+	// one, it must not be the master, which would give the metrics path
+	// everything instead of one read filter.
+	if collector != "" {
+		if err := controlplane.ValidateNodeID(collector); err != nil {
+			return fmt.Errorf("collector node id: %w", err)
+		}
+		if collector == master {
+			return fmt.Errorf("the collector must not be the master node id %q", master)
+		}
 	}
 	if tlsCert == "" || tlsKey == "" {
 		return fmt.Errorf("--tls-cert and --tls-key are required: hosts connect over wss")
@@ -115,7 +137,7 @@ func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, ma
 
 	minter := credential.NewMinter(secret)
 	verifier := credential.NewVerifier(secret)
-	hook := controlplane.NewAuthHook(verifier, hostACL(site, master), revoc, log)
+	hook := controlplane.NewAuthHook(verifier, hostACL(site, master, collector), revoc, log)
 	if l, lerr := net.Listen("tcp", wsAddr); lerr != nil {
 		return fmt.Errorf("the broker cannot bind %s: %w", wsAddr, lerr)
 	} else if cerr := l.Close(); cerr != nil {
@@ -141,7 +163,7 @@ func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, ma
 	defer closeControl()
 
 	log.Info("bits-messenger started", "site", site, "ws_addr", wsAddr,
-		"control_addr", controlAddr, "master", master)
+		"control_addr", controlAddr, "master", master, "collector", collector)
 
 	log.Info("bits-messenger stopping", "signal", (<-sig).String())
 	return nil

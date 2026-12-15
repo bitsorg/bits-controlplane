@@ -75,12 +75,15 @@ func (h *AuthHook) authNode(token string) (string, bool) {
 	return claims.Node, true
 }
 
-// ACLRule decides whether an authenticated node may read or write a topic;
-// each service supplies its own. Called on every publish and subscribe, and
-// once per CONNECT that declares a last will (write=true on the will topic),
-// where a refusal rejects the connection. Called from many goroutines, so it
-// must be fast, non-blocking and must not panic. It is consulted once for the
-// will, so a session keeps the will it was admitted with.
+// ACLRule decides whether an authenticated node may read or write a topic; each
+// service supplies its own. It is called on every publish, on every subscribe
+// with the filter, on every delivery to a subscriber with the concrete topic
+// name, and once per CONNECT that declares a last will (write=true on the will
+// topic), where a refusal rejects the connection. A rule that passes a filter
+// but not the topics it matches subscribes fine and then receives nothing.
+// Called from many goroutines, so it must be fast, non-blocking and must not
+// panic. The will is checked once, so a session keeps the will it was admitted
+// with.
 type ACLRule func(node, topic string, write bool) bool
 
 // willAllowed reports whether node may publish to the will topic it declared.
