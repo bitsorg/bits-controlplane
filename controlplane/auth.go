@@ -28,8 +28,15 @@ type AuthHook struct {
 	log      *slog.Logger
 
 	mu      sync.RWMutex
-	clients map[string]string // mqtt client-id -> authenticated node id
-	revoc   *Revocation       // shared revocation denylist
+	clients map[string]clientConn // mqtt client-id -> the connection holding it
+	revoc   *Revocation           // shared revocation denylist
+}
+
+// clientConn is who holds one mqtt client id. The connection itself identifies
+// the entry, so a stale disconnect can tell its own entry from a successor's.
+type clientConn struct {
+	node string
+	cl   *mqttbroker.Client
 }
 
 // NewAuthHook builds the hook. log must not be nil: a refused connection is
@@ -41,7 +48,7 @@ func NewAuthHook(v *credential.Verifier, acl ACLRule, revoc *Revocation, log *sl
 	}
 	return &AuthHook{
 		verifier: v, acl: acl, log: log,
-		clients: map[string]string{}, revoc: revoc,
+		clients: map[string]clientConn{}, revoc: revoc,
 	}
 }
 
@@ -108,8 +115,18 @@ func (h *AuthHook) OnConnectAuthenticate(cl *mqttbroker.Client, pk packets.Packe
 			"client", cl.ID, "node", node, "will_topic", pk.Connect.WillTopic)
 		return false
 	}
+	// A client id stays with the node holding it. Without this a node could
+	// present another's id: the broker hands over the session, publishes the
+	// victim's will on a path with no ACL check, and re-registers the victim's
+	// subscriptions for the newcomer without checking those either.
 	h.mu.Lock()
-	h.clients[cl.ID] = node
+	if held, ok := h.clients[cl.ID]; ok && held.node != node {
+		h.mu.Unlock()
+		h.log.Warn("broker: connection rejected (client id held by another node)",
+			"client", cl.ID, "node", node, "held_by", held.node)
+		return false
+	}
+	h.clients[cl.ID] = clientConn{node: node, cl: cl}
 	h.mu.Unlock()
 	// Stash the TOKEN-VERIFIED node on the client connection object itself, so
 	// authorization is tied to the connection's own lifetime. This overwrites
@@ -131,9 +148,18 @@ func (h *AuthHook) OnACLCheck(cl *mqttbroker.Client, topic string, write bool) b
 	return h.acl(string(cl.Properties.Username), topic, write)
 }
 
-func (h *AuthHook) OnDisconnect(cl *mqttbroker.Client, _ error, _ bool) {
+// OnDisconnect forgets the connection once the broker is done with it. expire is
+// the broker's own verdict on the session: while it is false the session lives on
+// without its socket, so the id stays bound or another node would inherit it.
+// Only this connection's own entry goes, never a successor's after a takeover.
+func (h *AuthHook) OnDisconnect(cl *mqttbroker.Client, _ error, expire bool) {
+	if !expire {
+		return
+	}
 	h.mu.Lock()
-	delete(h.clients, cl.ID)
+	if held, ok := h.clients[cl.ID]; ok && held.cl == cl {
+		delete(h.clients, cl.ID)
+	}
 	h.mu.Unlock()
 }
 
@@ -147,8 +173,8 @@ func (h *AuthHook) ClientsForNode(node string) []string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	var ids []string
-	for cid, n := range h.clients {
-		if n == node {
+	for cid, held := range h.clients {
+		if held.node == node {
 			ids = append(ids, cid)
 		}
 	}

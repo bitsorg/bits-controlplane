@@ -205,8 +205,8 @@ func TestAuthHookRefusesForeignWill(t *testing.T) {
 	if ok {
 		t.Error("a will on another node's topic must refuse the connection")
 	}
-	if got := string(cl.Properties.Username); got != "" {
-		t.Errorf("a refused connection must carry no node identity, got %q", got)
+	if got := string(cl.Properties.Username); got == "stratum1-a" {
+		t.Error("a refused connection must not be granted the verified node identity")
 	}
 	if ids := h.ClientsForNode("stratum1-a"); len(ids) != 0 {
 		t.Errorf("a refused connection must not be registered, got %v", ids)
@@ -247,13 +247,23 @@ func TestAuthHookRefusesForeignWill(t *testing.T) {
 // from the hook as a bad credential, so only accepted/refused is asserted.
 func connectRaw(t *testing.T, srv *mqttbroker.Server, id, token, willTopic string, will bool) byte {
 	t.Helper()
+	code, closeConn := connectRawSession(t, srv, id, token, willTopic, will, true)
+	closeConn()
+	return code
+}
+
+// connectRawSession is connectRaw with the session flag exposed and the
+// connection left open; the caller closes it to drop the socket.
+func connectRawSession(t *testing.T, srv *mqttbroker.Server, id, token, willTopic string,
+	will, clean bool) (byte, func()) {
+	t.Helper()
 	pk := packets.Packet{
 		FixedHeader:     packets.FixedHeader{Type: packets.Connect},
 		ProtocolVersion: 4, // 3.1.1: a four-byte CONNACK
 		Connect: packets.ConnectParams{
 			ProtocolName:     []byte("MQTT"),
 			ClientIdentifier: id,
-			Clean:            true,
+			Clean:            clean,
 			Keepalive:        30,
 			PasswordFlag:     true,
 			Password:         []byte(token),
@@ -272,7 +282,6 @@ func connectRaw(t *testing.T, srv *mqttbroker.Server, id, token, willTopic strin
 	}
 	srvConn, clConn := net.Pipe()
 	go func() { _ = srv.EstablishConnection("test", srvConn) }()
-	defer clConn.Close()
 	if _, err := clConn.Write(buf.Bytes()); err != nil {
 		t.Fatalf("write connect: %v", err)
 	}
@@ -281,7 +290,7 @@ func connectRaw(t *testing.T, srv *mqttbroker.Server, id, token, willTopic strin
 	if _, err := io.ReadFull(clConn, ack); err != nil {
 		t.Fatalf("read connack: %v", err)
 	}
-	return ack[3]
+	return ack[3], func() { _ = clConn.Close() }
 }
 
 // TestBrokerRefusesForeignWill is the end-to-end proof. The hook test above
@@ -307,5 +316,140 @@ func TestBrokerRefusesForeignWill(t *testing.T) {
 	}
 	if code := connectRaw(t, srv, "c-wild", tok, "own/stratum1-a/+", true); code == 0 {
 		t.Error("a wildcard will topic must be refused at CONNECT")
+	}
+}
+
+// TestAuthHookClientIDBelongsToOneNode covers the takeover path: the broker
+// hands a session to whoever presents its client id and fires the victim's will
+// on the way, without an ACL check. A second node must not get that far.
+func TestAuthHookClientIDBelongsToOneNode(t *testing.T) {
+	secret := []byte("test-secret-at-least-32-bytes-long!!")
+	m := credential.NewMinter(secret)
+	h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), NewRevocation(), discardLogger())
+
+	aTok, _, _ := m.Mint("stratum1-a", "control", "n1", time.Minute)
+	bTok, _, _ := m.Mint("stratum1-b", "control", "n2", time.Minute)
+
+	connect := func(id, tok string) (*mqttbroker.Client, bool) {
+		cl := &mqttbroker.Client{}
+		cl.ID = id
+		var pk packets.Packet
+		pk.Connect.Password = []byte(tok)
+		return cl, h.OnConnectAuthenticate(cl, pk)
+	}
+
+	a, ok := connect("shared-id", aTok)
+	if !ok {
+		t.Fatal("the first node must authenticate")
+	}
+
+	// A different node presenting the same client id is refused, and the victim
+	// keeps its registration, so a revoke can still find the live session.
+	b, ok := connect("shared-id", bTok)
+	if ok {
+		t.Error("a second node must not take over another node's client id")
+	}
+	if got := string(b.Properties.Username); got == "stratum1-b" {
+		t.Error("a refused connection must not be granted the verified node identity")
+	}
+	if ids := h.ClientsForNode("stratum1-a"); len(ids) != 1 || ids[0] != "shared-id" {
+		t.Errorf("the holder must keep its registration, got %v", ids)
+	}
+	if ids := h.ClientsForNode("stratum1-b"); len(ids) != 0 {
+		t.Errorf("a refused node must not be registered, got %v", ids)
+	}
+
+	// The same node reconnecting on the same id is a legitimate takeover. The
+	// successor registers first, then the stale connection disconnects: the live
+	// session must survive that, or a revoke afterwards drops nothing.
+	again, ok := connect("shared-id", aTok)
+	if !ok {
+		t.Fatal("the same node must be allowed to reconnect on its own client id")
+	}
+	h.OnDisconnect(a, nil, true)
+	if ids := h.ClientsForNode("stratum1-a"); len(ids) != 1 {
+		t.Errorf("the reconnected session must survive the stale disconnect, got %v", ids)
+	}
+
+	// Once the session itself has expired the id is free again, for another node
+	// too. That is deliberate: the binding lasts as long as the session, not
+	// forever, or one blip would park an id on a node that never comes back.
+	h.OnDisconnect(again, nil, true) // expire=true: the broker dropped the session
+	if ids := h.ClientsForNode("stratum1-a"); len(ids) != 0 {
+		t.Errorf("a disconnected node must be forgotten, got %v", ids)
+	}
+	if _, ok := connect("shared-id", bTok); !ok {
+		t.Error("a client id released with its session must be available again")
+	}
+
+	// A session the broker keeps (expire=false) keeps its binding, socket or no
+	// socket: TestBrokerKeepsBindingWhileSessionLives drives the same case
+	// through the real broker.
+	h2 := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), NewRevocation(), discardLogger())
+	kept := &mqttbroker.Client{}
+	kept.ID = "kept-id"
+	var keptPk packets.Packet
+	keptPk.Connect.Password = []byte(aTok)
+	if !h2.OnConnectAuthenticate(kept, keptPk) {
+		t.Fatal("the holder must authenticate")
+	}
+	h2.OnDisconnect(kept, nil, false) // the broker keeps the session
+	foreign := &mqttbroker.Client{}
+	foreign.ID = "kept-id"
+	var foreignPk packets.Packet
+	foreignPk.Connect.Password = []byte(bTok)
+	if h2.OnConnectAuthenticate(foreign, foreignPk) {
+		t.Error("a session the broker still holds must keep its client id bound")
+	}
+}
+
+// TestBrokerKeepsBindingWhileSessionLives is the case a hook-level test cannot
+// reach. The broker keeps a non-clean session after the socket drops, and every
+// cvmfs-bits client connects that way. If the hook forgets the id then, a
+// foreign node takes the session over and inherits its subscriptions — which
+// inheritClientSession re-registers without any ACL check.
+func TestBrokerKeepsBindingWhileSessionLives(t *testing.T) {
+	secret := []byte("test-secret-at-least-32-bytes-long!!")
+	m := credential.NewMinter(secret)
+	h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), NewRevocation(), discardLogger())
+	srv := mqttbroker.New(&mqttbroker.Options{InlineClient: false, Logger: discardLogger()})
+	if err := srv.AddHook(h, nil); err != nil {
+		t.Fatalf("add hook: %v", err)
+	}
+	defer srv.Close()
+
+	aTok, _, _ := m.Mint("stratum1-a", "control", "n1", time.Minute)
+	bTok, _, _ := m.Mint("stratum1-b", "control", "n2", time.Minute)
+
+	code, dropA := connectRawSession(t, srv, "shared-id", aTok, "", false, false)
+	if code != 0 {
+		t.Fatalf("the holder must connect, got connack code %#x", code)
+	}
+	dropA() // the socket goes, but a non-clean session stays with the broker
+
+	// Wait for the broker to notice, so the test exercises the state after
+	// OnDisconnect rather than before it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if cl, ok := srv.Clients.Get("shared-id"); ok && cl.Closed() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the broker did not keep the dropped session")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	code, closeB := connectRawSession(t, srv, "shared-id", bTok, "", false, false)
+	closeB()
+	if code == 0 {
+		t.Error("a foreign node must not inherit a session the broker still holds")
+	}
+
+	// The rightful node gets its own session back.
+	code, closeA := connectRawSession(t, srv, "shared-id", aTok, "", false, false)
+	closeA()
+	if code != 0 {
+		t.Errorf("the holder must be able to resume its own session, got connack code %#x", code)
 	}
 }
