@@ -32,8 +32,10 @@ the entire authorization decision. Two exist today.
 - **cvmfs-prepub** (in that repository): the publisher may do anything; a
   receiver may subscribe freely but publish only to its own presence topic.
 
-A rule runs on every publish and subscribe, from many goroutines, so it must be
-fast, non-blocking and must not panic. Validate any identifier you interpolate
+A rule runs on every publish and subscribe, and once per CONNECT that declares
+a last will — a will the rule refuses rejects the connection, since the broker
+publishes a will without consulting the rule. It runs from many goroutines, so
+it must be fast, non-blocking and must not panic. Validate any identifier you interpolate
 into a topic with `ValidateNodeID`: a `+` or `#` in one would widen the prefix
 the rule compares against.
 

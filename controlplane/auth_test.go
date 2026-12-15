@@ -4,8 +4,11 @@
 package controlplane
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,9 +22,9 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// testACL tells the publisher from any other node, and lets a node write only
-// under its own prefix. Enough to exercise the hook; prepub's real rule lives
-// with prepub.
+// testACL tells the publisher from any other node, and lets a node write its own
+// topic and anything under it — the shape the real rules have, so a wildcard
+// topic reaches the hook's own filter check. prepub's real rule lives with prepub.
 func testACL(publisher string) ACLRule {
 	return func(node, topic string, write bool) bool {
 		if node != "" && node == publisher {
@@ -30,7 +33,11 @@ func testACL(publisher string) ACLRule {
 		if !write {
 			return true
 		}
-		return node != "" && topic == "own/"+node
+		if node == "" {
+			return false
+		}
+		own := "own/" + node
+		return topic == own || strings.HasPrefix(topic, own+"/")
 	}
 }
 
@@ -160,5 +167,145 @@ func TestAuthHookNoRuleDenies(t *testing.T) {
 		if h.OnACLCheck(cl, "cvmfs/repos/r/announce", write) {
 			t.Errorf("write=%v: no rule must mean no access, even for the publisher", write)
 		}
+	}
+}
+
+// TestAuthHookRefusesForeignWill locks in the last-will hole: the broker
+// publishes a will with no ACL check on the publish side, so the will topic has
+// to be authorized at CONNECT or a host could plant one — retained, even — on
+// another host's topic.
+func TestAuthHookRefusesForeignWill(t *testing.T) {
+	secret := []byte("test-secret-at-least-32-bytes-long!!")
+	m := credential.NewMinter(secret)
+	newHook := func() *AuthHook {
+		return NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), NewRevocation(), discardLogger())
+	}
+	recvTok, _, _ := m.Mint("stratum1-a", "control", "n1", time.Minute)
+	pubTok, _, _ := m.Mint("publisher", "control", "n2", time.Minute)
+
+	// A fresh hook per case: a shared one would let an earlier accepted connect
+	// decide what ClientsForNode returns below.
+	connect := func(h *AuthHook, id, tok, willTopic string, will bool) (*mqttbroker.Client, bool) {
+		cl := &mqttbroker.Client{}
+		cl.ID = id
+		var pk packets.Packet
+		pk.Connect.Password = []byte(tok)
+		pk.Connect.WillFlag = will
+		if will { // retain with no will is a protocol violation, refused before the hook
+			pk.Connect.WillTopic = willTopic
+			pk.Connect.WillRetain = true
+		}
+		return cl, h.OnConnectAuthenticate(cl, pk)
+	}
+
+	// A will on another host's topic is refused, and the refused connection is
+	// left with no identity and no entry in the clients map.
+	h := newHook()
+	cl, ok := connect(h, "recv-foreign", recvTok, "own/stratum1-b", true)
+	if ok {
+		t.Error("a will on another node's topic must refuse the connection")
+	}
+	if got := string(cl.Properties.Username); got != "" {
+		t.Errorf("a refused connection must carry no node identity, got %q", got)
+	}
+	if ids := h.ClientsForNode("stratum1-a"); len(ids) != 0 {
+		t.Errorf("a refused connection must not be registered, got %v", ids)
+	}
+
+	// A wildcard will topic is refused whatever the rule says: the broker would
+	// publish it under that literal name to every wildcard subscriber.
+	for _, topic := range []string{"own/stratum1-a/+", "own/stratum1-a/#"} {
+		if _, ok := connect(newHook(), "recv-wild", recvTok, topic, true); ok {
+			t.Errorf("a wildcard will topic %q must refuse the connection", topic)
+		}
+	}
+
+	// Its own topic is fine, retained: that is how presence works.
+	if _, ok := connect(newHook(), "recv-own", recvTok, "own/stratum1-a", true); !ok {
+		t.Error("a will on the node's own topic must be accepted")
+	}
+
+	// No will at all stays accepted.
+	if _, ok := connect(newHook(), "recv-nowill", recvTok, "", false); !ok {
+		t.Error("a connection without a will must be accepted")
+	}
+
+	// The publisher may write anywhere under this rule, so its will is accepted.
+	if _, ok := connect(newHook(), "pub-will", pubTok, "cvmfs/repos/r/announce", true); !ok {
+		t.Error("the publisher's will must be accepted")
+	}
+
+	// With no rule configured, a will is denied like every other topic.
+	nh := NewAuthHook(credential.NewVerifier(secret), nil, NewRevocation(), discardLogger())
+	if _, ok := connect(nh, "norule", recvTok, "own/stratum1-a", true); ok {
+		t.Error("no rule must deny a will topic too")
+	}
+}
+
+// connectRaw drives a real CONNECT through the broker's own connection path and
+// returns the CONNACK reason code; 0 is success. Mochi reports every refusal
+// from the hook as a bad credential, so only accepted/refused is asserted.
+func connectRaw(t *testing.T, srv *mqttbroker.Server, id, token, willTopic string, will bool) byte {
+	t.Helper()
+	pk := packets.Packet{
+		FixedHeader:     packets.FixedHeader{Type: packets.Connect},
+		ProtocolVersion: 4, // 3.1.1: a four-byte CONNACK
+		Connect: packets.ConnectParams{
+			ProtocolName:     []byte("MQTT"),
+			ClientIdentifier: id,
+			Clean:            true,
+			Keepalive:        30,
+			PasswordFlag:     true,
+			Password:         []byte(token),
+			WillFlag:         will,
+		},
+	}
+	if will {
+		pk.Connect.WillTopic = willTopic
+		pk.Connect.WillPayload = []byte(`{"online":false}`)
+		pk.Connect.WillQos = 1
+		pk.Connect.WillRetain = true
+	}
+	var buf bytes.Buffer
+	if err := pk.ConnectEncode(&buf); err != nil {
+		t.Fatalf("encode connect: %v", err)
+	}
+	srvConn, clConn := net.Pipe()
+	go func() { _ = srv.EstablishConnection("test", srvConn) }()
+	defer clConn.Close()
+	if _, err := clConn.Write(buf.Bytes()); err != nil {
+		t.Fatalf("write connect: %v", err)
+	}
+	_ = clConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	ack := make([]byte, 4)
+	if _, err := io.ReadFull(clConn, ack); err != nil {
+		t.Fatalf("read connack: %v", err)
+	}
+	return ack[3]
+}
+
+// TestBrokerRefusesForeignWill is the end-to-end proof. The hook test above
+// builds the CONNECT by hand; this one hands real bytes to the broker, so it
+// also shows that the will fields reach the hook at all.
+func TestBrokerRefusesForeignWill(t *testing.T) {
+	secret := []byte("test-secret-at-least-32-bytes-long!!")
+	m := credential.NewMinter(secret)
+	h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), NewRevocation(), discardLogger())
+	srv := mqttbroker.New(&mqttbroker.Options{InlineClient: false, Logger: discardLogger()})
+	if err := srv.AddHook(h, nil); err != nil {
+		t.Fatalf("add hook: %v", err)
+	}
+	defer srv.Close()
+
+	tok, _, _ := m.Mint("stratum1-a", "control", "n1", time.Minute)
+
+	if code := connectRaw(t, srv, "c-own", tok, "own/stratum1-a", true); code != 0 {
+		t.Fatalf("a will on the node's own topic must connect, got connack code %#x", code)
+	}
+	if code := connectRaw(t, srv, "c-foreign", tok, "own/stratum1-b", true); code == 0 {
+		t.Error("a will on another node's topic must be refused at CONNECT")
+	}
+	if code := connectRaw(t, srv, "c-wild", tok, "own/stratum1-a/+", true); code == 0 {
+		t.Error("a wildcard will topic must be refused at CONNECT")
 	}
 }

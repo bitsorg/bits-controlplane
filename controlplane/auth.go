@@ -18,7 +18,8 @@ import (
 // the credential token scheme — no certificates. A client presents its scoped
 // bearer token (obtained via the challenge/response enrollment) as the MQTT
 // CONNECT password; the hook verifies the HMAC signature + expiry, records the
-// node identity, and enforces per-role topic ACLs. A revocation denylist plus
+// node identity, and enforces per-role topic ACLs on publish, subscribe and on
+// the last will declared at CONNECT. A revocation denylist plus
 // active disconnect (in-process broker) gives immediate cut-off.
 type AuthHook struct {
 	mqttbroker.HookBase
@@ -68,14 +69,43 @@ func (h *AuthHook) authNode(token string) (string, bool) {
 }
 
 // ACLRule decides whether an authenticated node may read or write a topic;
-// each service supplies its own. Called on every publish and subscribe, from
-// many goroutines, so it must be fast, non-blocking and must not panic.
+// each service supplies its own. Called on every publish and subscribe, and
+// once per CONNECT that declares a last will (write=true on the will topic),
+// where a refusal rejects the connection. Called from many goroutines, so it
+// must be fast, non-blocking and must not panic. It is consulted once for the
+// will, so a session keeps the will it was admitted with.
 type ACLRule func(node, topic string, write bool) bool
+
+// willAllowed reports whether node may publish to the will topic it declared.
+// It consults the rule directly, not OnACLCheck, which would read the identity
+// off cl.Properties.Username — still the client-supplied CONNECT username here.
+// A nil rule denies, exactly as OnACLCheck does.
+func (h *AuthHook) willAllowed(node, topic string) bool {
+	if h.acl == nil {
+		return false
+	}
+	// The broker validates a publish topic but not a will topic, so a will on
+	// "a/+" would be published under that literal name and reach every wildcard
+	// subscriber of the subtree. Hold it to what a publish must satisfy.
+	if !mqttbroker.IsValidFilter(topic, true) {
+		return false
+	}
+	return h.acl(node, topic, true)
+}
 
 func (h *AuthHook) OnConnectAuthenticate(cl *mqttbroker.Client, pk packets.Packet) bool {
 	node, ok := h.authNode(string(pk.Connect.Password))
 	if !ok {
 		h.log.Warn("broker: connection rejected (bad/expired/revoked token)", "client", cl.ID)
+		return false
+	}
+	// The broker publishes a last will without an ACL check on the publish side,
+	// so a will on another node's topic is refused here instead. Refusing the
+	// connection costs the client a confusing bad-credential code, but a will
+	// dropped in silence would leave a host believing presence works.
+	if pk.Connect.WillFlag && !h.willAllowed(node, pk.Connect.WillTopic) {
+		h.log.Warn("broker: connection rejected (will topic not allowed)",
+			"client", cl.ID, "node", node, "will_topic", pk.Connect.WillTopic)
 		return false
 	}
 	h.mu.Lock()
