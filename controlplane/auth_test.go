@@ -247,15 +247,17 @@ func TestAuthHookRefusesForeignWill(t *testing.T) {
 // from the hook as a bad credential, so only accepted/refused is asserted.
 func connectRaw(t *testing.T, srv *mqttbroker.Server, id, token, willTopic string, will bool) byte {
 	t.Helper()
-	code, closeConn := connectRawSession(t, srv, id, token, willTopic, will, true)
-	closeConn()
+	code, conn := connectRawSession(t, srv, id, token, willTopic, will, true)
+	_ = conn.Close()
 	return code
 }
 
 // connectRawSession is connectRaw with the session flag exposed and the
-// connection left open; the caller closes it to drop the socket.
+// connection handed back open; the caller closes it to drop the socket. net.Pipe
+// is synchronous, so a caller that keeps it open must drain it or the broker's
+// write loop blocks on the first packet it sends.
 func connectRawSession(t *testing.T, srv *mqttbroker.Server, id, token, willTopic string,
-	will, clean bool) (byte, func()) {
+	will, clean bool) (byte, net.Conn) {
 	t.Helper()
 	pk := packets.Packet{
 		FixedHeader:     packets.FixedHeader{Type: packets.Connect},
@@ -290,7 +292,7 @@ func connectRawSession(t *testing.T, srv *mqttbroker.Server, id, token, willTopi
 	if _, err := io.ReadFull(clConn, ack); err != nil {
 		t.Fatalf("read connack: %v", err)
 	}
-	return ack[3], func() { _ = clConn.Close() }
+	return ack[3], clConn
 }
 
 // TestBrokerRefusesForeignWill is the end-to-end proof. The hook test above
@@ -352,8 +354,8 @@ func TestAuthHookClientIDBelongsToOneNode(t *testing.T) {
 	if got := string(b.Properties.Username); got == "stratum1-b" {
 		t.Error("a refused connection must not be granted the verified node identity")
 	}
-	if ids := h.ClientsForNode("stratum1-a"); len(ids) != 1 || ids[0] != "shared-id" {
-		t.Errorf("the holder must keep its registration, got %v", ids)
+	if live := h.ClientsForNode("stratum1-a"); len(live) != 1 || live[0] != a {
+		t.Errorf("the holder must keep its registration, got %d entries", len(live))
 	}
 	if ids := h.ClientsForNode("stratum1-b"); len(ids) != 0 {
 		t.Errorf("a refused node must not be registered, got %v", ids)
@@ -367,8 +369,8 @@ func TestAuthHookClientIDBelongsToOneNode(t *testing.T) {
 		t.Fatal("the same node must be allowed to reconnect on its own client id")
 	}
 	h.OnDisconnect(a, nil, true)
-	if ids := h.ClientsForNode("stratum1-a"); len(ids) != 1 {
-		t.Errorf("the reconnected session must survive the stale disconnect, got %v", ids)
+	if live := h.ClientsForNode("stratum1-a"); len(live) != 1 || live[0] != again {
+		t.Errorf("the reconnected session must survive the stale disconnect, got %d entries", len(live))
 	}
 
 	// Once the session itself has expired the id is free again, for another node
@@ -421,11 +423,11 @@ func TestBrokerKeepsBindingWhileSessionLives(t *testing.T) {
 	aTok, _, _ := m.Mint("stratum1-a", "control", "n1", time.Minute)
 	bTok, _, _ := m.Mint("stratum1-b", "control", "n2", time.Minute)
 
-	code, dropA := connectRawSession(t, srv, "shared-id", aTok, "", false, false)
+	code, connA := connectRawSession(t, srv, "shared-id", aTok, "", false, false)
 	if code != 0 {
 		t.Fatalf("the holder must connect, got connack code %#x", code)
 	}
-	dropA() // the socket goes, but a non-clean session stays with the broker
+	_ = connA.Close() // the socket goes, but a non-clean session stays with the broker
 
 	// Wait for the broker to notice, so the test exercises the state after
 	// OnDisconnect rather than before it.
@@ -440,16 +442,97 @@ func TestBrokerKeepsBindingWhileSessionLives(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	code, closeB := connectRawSession(t, srv, "shared-id", bTok, "", false, false)
-	closeB()
+	code, connB := connectRawSession(t, srv, "shared-id", bTok, "", false, false)
+	_ = connB.Close()
 	if code == 0 {
 		t.Error("a foreign node must not inherit a session the broker still holds")
 	}
 
 	// The rightful node gets its own session back.
-	code, closeA := connectRawSession(t, srv, "shared-id", aTok, "", false, false)
-	closeA()
+	code, connA2 := connectRawSession(t, srv, "shared-id", aTok, "", false, false)
+	_ = connA2.Close()
 	if code != 0 {
 		t.Errorf("the holder must be able to resume its own session, got connack code %#x", code)
+	}
+}
+
+// TestAuthHookForgetsExpiredSession covers the other end of the binding. A
+// session the broker keeps holds its client id here too, so the broker's expiry
+// callback is what releases it. This drives the callback directly; whether the
+// broker ever reaches it depends on its MaximumSessionExpiryInterval.
+func TestAuthHookForgetsExpiredSession(t *testing.T) {
+	secret := []byte("test-secret-at-least-32-bytes-long!!")
+	m := credential.NewMinter(secret)
+	h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), NewRevocation(), discardLogger())
+	aTok, _, _ := m.Mint("stratum1-a", "control", "n1", time.Minute)
+	bTok, _, _ := m.Mint("stratum1-b", "control", "n2", time.Minute)
+
+	connect := func(id, tok string) (*mqttbroker.Client, bool) {
+		cl := &mqttbroker.Client{}
+		cl.ID = id
+		var pk packets.Packet
+		pk.Connect.Password = []byte(tok)
+		return cl, h.OnConnectAuthenticate(cl, pk)
+	}
+
+	a, ok := connect("kept-id", aTok)
+	if !ok {
+		t.Fatal("the holder must authenticate")
+	}
+	h.OnDisconnect(a, nil, false) // the broker keeps the session
+	if live := h.ClientsForNode("stratum1-a"); len(live) != 1 {
+		t.Fatalf("a kept session must stay registered, got %d entries", len(live))
+	}
+
+	h.OnClientExpired(a) // the broker has now dropped it
+	if live := h.ClientsForNode("stratum1-a"); len(live) != 0 {
+		t.Errorf("an expired session must be forgotten, still holding %d", len(live))
+	}
+	if _, ok := connect("kept-id", bTok); !ok {
+		t.Error("the id of an expired session must be available again")
+	}
+
+	// Expiry of a connection that is no longer the holder must leave the
+	// holder alone — the same guard the stale disconnect needs.
+	b2, ok := connect("taken-id", bTok)
+	if !ok {
+		t.Fatal("the holder must authenticate")
+	}
+	stale := &mqttbroker.Client{}
+	stale.ID = "taken-id"
+	h.OnClientExpired(stale)
+	held := false
+	for _, cl := range h.ClientsForNode("stratum1-b") {
+		if cl == b2 {
+			held = true
+		}
+	}
+	if !held {
+		t.Error("expiry of a stale connection must not forget the holder of that id")
+	}
+
+	// An id the hook never held is not an error, and takes nothing with it.
+	before := len(h.ClientsForNode("stratum1-b"))
+	unknown := &mqttbroker.Client{}
+	unknown.ID = "never-seen"
+	h.OnClientExpired(unknown)
+	if after := len(h.ClientsForNode("stratum1-b")); after != before {
+		t.Errorf("expiry of an unknown id changed the registry: %d then %d", before, after)
+	}
+}
+
+// The hook only receives a callback it advertises, so the set is part of the
+// contract: dropping one here would quietly disable the behaviour it carries.
+func TestAuthHookProvides(t *testing.T) {
+	h := NewAuthHook(nil, nil, NewRevocation(), discardLogger())
+	for _, b := range []byte{
+		mqttbroker.OnConnectAuthenticate,
+		mqttbroker.OnACLCheck,
+		mqttbroker.OnDisconnect,
+		mqttbroker.OnClientExpired,
+	} {
+		if !h.Provides(b) {
+			t.Errorf("the hook must advertise callback %d", b)
+		}
 	}
 }

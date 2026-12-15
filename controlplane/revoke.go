@@ -64,9 +64,14 @@ func RevokeHandler(revoc *Revocation, hook *AuthHook, srv *mqttbroker.Server,
 		perr := revoc.Revoke(req.Node)
 		dropped := 0
 		if hook != nil && srv != nil {
-			for _, cid := range hook.ClientsForNode(req.Node) {
-				if cl, ok := srv.Clients.Get(cid); ok {
-					_ = srv.DisconnectClient(cl, packets.ErrAdministrativeAction)
+			// The hook hands back the connections it authenticated, so what is
+			// dropped is the revoked node's own session even if the broker's
+			// registry no longer lists its id. Only a connection that was still
+			// open counts: disconnecting one already closed changes nothing.
+			for _, cl := range hook.ClientsForNode(req.Node) {
+				open := !cl.Closed()
+				_ = srv.DisconnectClient(cl, packets.ErrAdministrativeAction)
+				if open {
 					dropped++
 				}
 			}

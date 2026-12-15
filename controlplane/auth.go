@@ -59,6 +59,7 @@ func (h *AuthHook) Provides(b byte) bool {
 		mqttbroker.OnConnectAuthenticate,
 		mqttbroker.OnACLCheck,
 		mqttbroker.OnDisconnect,
+		mqttbroker.OnClientExpired,
 	}, []byte{b})
 }
 
@@ -166,20 +167,35 @@ func (h *AuthHook) OnDisconnect(cl *mqttbroker.Client, _ error, expire bool) {
 	h.mu.Unlock()
 }
 
+// OnClientExpired is the other end of OnDisconnect: the broker calls it when it
+// drops a session it had kept, and that is the only thing that releases the id
+// of a session whose socket died without its read loop ever starting. The broker
+// only expires sessions if its MaximumSessionExpiryInterval is finite; left at
+// the default of MaxUint32 nothing expires and nothing here is released.
+func (h *AuthHook) OnClientExpired(cl *mqttbroker.Client) {
+	h.mu.Lock()
+	if held, ok := h.clients[cl.ID]; ok && held.cl == cl {
+		delete(h.clients, cl.ID)
+	}
+	h.mu.Unlock()
+}
+
 // revoke marks a node revoked (future connects refused) without dropping live
 // sessions; production goes through Revocation.Revoke, beside the disconnect loop.
 func (h *AuthHook) revoke(node string) error { return h.revoc.Revoke(node) }
 
-// ClientsForNode returns the mqtt client-ids currently authenticated as node
-// (used by the revoke command to actively disconnect live sessions).
-func (h *AuthHook) ClientsForNode(node string) []string {
+// ClientsForNode returns the connections currently authenticated as node, for
+// the revoke command to drop. It hands back the connections themselves, not
+// their ids: an id the broker's registry no longer lists cannot be resolved
+// again, and that session would escape the revoke.
+func (h *AuthHook) ClientsForNode(node string) []*mqttbroker.Client {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	var ids []string
-	for cid, held := range h.clients {
+	var live []*mqttbroker.Client
+	for _, held := range h.clients {
 		if held.node == node {
-			ids = append(ids, cid)
+			live = append(live, held.cl)
 		}
 	}
-	return ids
+	return live
 }
