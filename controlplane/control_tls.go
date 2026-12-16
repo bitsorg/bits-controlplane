@@ -51,15 +51,21 @@ func (c ControlTLSConfig) Validate() error {
 		return fmt.Errorf("control endpoints: Revocation is required")
 	case c.Logger == nil:
 		return fmt.Errorf("control endpoints: Logger is required")
+	case c.Enroll.Scope != "" && c.Enroll.Scope != credential.ScopeControl:
+		// Enrolment would succeed and every CONNECT would then be refused as a
+		// bad token, which says nothing about the real cause.
+		return fmt.Errorf("control endpoints: Enroll.Scope must be %q, got %q",
+			credential.ScopeControl, c.Enroll.Scope)
 	}
 	return nil
 }
 
 // newControlServer builds the control listener's HTTP server. ReadTimeout and
-// WriteTimeout matter as much as the header timeout here: the bodies are small
-// JSON, and without them a request that dribbles its body holds a connection
-// for as long as it likes. The rate limiter does not help — it counts requests,
-// not connections held open.
+// WriteTimeout matter as much as the header timeout: the bodies here are small
+// JSON, and without them a request that dribbles its body holds a connection for
+// as long as it likes. The rate limiter does not help — it counts requests, not
+// connections held open. The TLS handshake budget is unchanged, being the
+// smallest positive timeout of the three.
 func newControlServer(h http.Handler, tlsCfg *tls.Config) *http.Server {
 	return &http.Server{
 		Handler:           h,

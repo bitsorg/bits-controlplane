@@ -84,7 +84,7 @@ func NewEnrollServer(keys EnrollKeyStore, minter *Minter, log func(string, ...an
 	return &EnrollServer{
 		Keys:     keys,
 		Minter:   minter,
-		Scope:    "control", // the MQTT hook requires this value; see AuthHook.authNode
+		Scope:    ScopeControl,
 		TokenTTL: 10 * time.Minute,
 		NonceTTL: 2 * time.Minute,
 		log:      log,
@@ -97,7 +97,7 @@ func (s *EnrollServer) scope() string {
 	if s.Scope != "" {
 		return s.Scope
 	}
-	return "control"
+	return ScopeControl
 }
 
 func (s *EnrollServer) tokenTTL() time.Duration {

@@ -40,6 +40,10 @@ var ErrToken = errors.New("credential: invalid token")
 
 var b64 = base64.RawURLEncoding
 
+// ScopeControl is the scope enrolment mints and the MQTT hook requires. A token
+// carrying any other scope is refused at CONNECT, so the two must agree.
+const ScopeControl = "control"
+
 // Minter issues tokens signed with a server secret. The same secret backs the
 // Verifier; keep it on Stratum 0 only.
 type Minter struct {

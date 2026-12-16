@@ -218,11 +218,34 @@ func TestStartControlTLSRefusesInvalidConfig(t *testing.T) {
 	}
 }
 
+// TestControlTLSRejectsForeignScope: enrolling with a scope the broker will not
+// accept leaves a service that enrols hosts and then refuses every one of them,
+// reported only as a bad token. Catch it at startup instead.
+func TestControlTLSRejectsForeignScope(t *testing.T) {
+	base := func() ControlTLSConfig {
+		es := credential.NewEnrollServer(nil, credential.NewMinter(
+			[]byte("test-secret-at-least-32-bytes-long!!")), nil)
+		return ControlTLSConfig{
+			Addr: "127.0.0.1:0", TLSConfig: &tls.Config{}, Enroll: es,
+			Verifier:  credential.NewVerifier([]byte("test-secret-at-least-32-bytes-long!!")),
+			AdminNode: "bits-admin", Revocation: NewRevocation(), Logger: discardLogger(),
+		}
+	}
+	if err := base().Validate(); err != nil {
+		t.Fatalf("the default scope must validate: %v", err)
+	}
+	c := base()
+	c.Enroll.Scope = "metrics"
+	if err := c.Validate(); err == nil {
+		t.Error("a scope the broker refuses must be a startup error")
+	}
+}
+
 // TestControlServerTimeouts pins the control listener's timeouts. Showing the
 // effect would need a live TLS listener and a client that dribbles a body, so
-// this pins the configuration instead: with no read timeout such a request
+// this pins the configuration instead: without a read timeout such a request
 // holds its connection indefinitely, and the rate limiter counts requests
-// rather than open connections.
+// rather than connections held open.
 func TestControlServerTimeouts(t *testing.T) {
 	s := newControlServer(http.NewServeMux(), nil)
 	for _, tc := range []struct {

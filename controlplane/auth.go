@@ -66,10 +66,9 @@ func (h *AuthHook) Provides(b byte) bool {
 // authNode verifies a token and returns the authenticated node id. It is the
 // pure, testable core of OnConnectAuthenticate.
 func (h *AuthHook) authNode(token string) (string, bool) {
-	// Scope "control" is what enrolment mints. Requiring it keeps a token the
-	// same secret may one day mint for another purpose from opening a session:
-	// the signature alone would otherwise be enough.
-	claims, err := h.verifier.Verify(token, "control")
+	// The signature alone is not a licence to connect: a token the same secret
+	// mints for another purpose must not open a session.
+	claims, err := h.verifier.Verify(token, credential.ScopeControl)
 	if err != nil {
 		return "", false
 	}

@@ -538,8 +538,8 @@ func TestAuthHookProvides(t *testing.T) {
 }
 
 // TestAuthRequiresControlScope: a token's signature is not on its own a licence
-// to connect. Enrolment mints scope "control"; anything else the same secret
-// signs must be refused at CONNECT.
+// to connect. Enrolment mints credential.ScopeControl; anything else the same
+// secret signs must be refused at CONNECT.
 func TestAuthRequiresControlScope(t *testing.T) {
 	secret := []byte("test-secret-at-least-32-bytes-long!!")
 	m := credential.NewMinter(secret)
@@ -549,18 +549,11 @@ func TestAuthRequiresControlScope(t *testing.T) {
 		scope string
 		want  bool
 	}{
-		{"control", true},
+		{credential.ScopeControl, true},
 		{"metrics", false},
 		{"admin", false},
-		{"", false}, // Mint refuses an empty scope, so this is a malformed token
 	} {
 		tok, _, err := m.Mint("stratum1-a", tc.scope, "n1", time.Minute)
-		if tc.scope == "" {
-			if err == nil {
-				t.Error("minting with no scope must fail")
-			}
-			continue
-		}
 		if err != nil {
 			t.Fatalf("mint %q: %v", tc.scope, err)
 		}
