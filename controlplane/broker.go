@@ -16,6 +16,11 @@ import (
 	"github.com/mochi-mqtt/server/v2/listeners"
 )
 
+// maxPacketSize bounds a single MQTT packet, header and topic included. Far
+// above this control plane's traffic, and the same order as the per-connection
+// write buffer mochi already allocates.
+const maxPacketSize = 256 << 10
+
 // StartBroker starts an in-process Mochi MQTT broker exposing a single
 // WebSocket listener, so the pull control plane runs ON Stratum 0 with no
 // separate broker (mosquitto) container. Receivers connect over ws:// (dev) or
@@ -23,6 +28,10 @@ import (
 //
 // With no authHook the listener is allow-all (dev/testbed); production passes a
 // token-auth hook. Caller must call the returned func on shutdown.
+//
+// Every packet is capped at maxPacketSize; a client that declares more has its
+// connection dropped (and its last will published), so the cap must stay above
+// the largest payload any rule here permits.
 //
 // sessionExpiry is how many seconds a session outlives its socket. Mochi's own
 // default is MaxUint32, under which nothing is ever expired: a dropped session
@@ -33,11 +42,11 @@ func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, sessionE
 	log *slog.Logger) (func(), *mqttbroker.Server, error) {
 	caps := mqttbroker.NewDefaultServerCapabilities()
 	caps.MaximumSessionExpiryInterval = sessionExpiry
-	// Mochi defaults this to 0, which skips its size check entirely, so an
-	// unauthenticated socket can declare a huge packet and have the memory put
-	// aside before it sends a byte or presents a token. 256 KiB is far above
-	// anything this control plane carries.
-	caps.MaximumPacketSize = 256 << 10
+	// Mochi defaults this to 0, which skips its size check, and it allocates the
+	// declared length before the body arrives and before the sender has
+	// authenticated. The budget covers topic and properties too, so the usable
+	// payload is a little under it.
+	caps.MaximumPacketSize = maxPacketSize
 	// Give the broker our logger, or it writes its own lines to stdout while the
 	// service writes to stderr.
 	server := mqttbroker.New(&mqttbroker.Options{

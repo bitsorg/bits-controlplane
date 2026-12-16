@@ -5,6 +5,7 @@ package controlplane
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -96,10 +97,9 @@ func TestBrokerExpiresKeptSession(t *testing.T) {
 }
 
 // TestBrokerRefusesOversizePacket pins the other capability StartBroker sets.
-// Mochi's MaximumPacketSize defaults to 0, which skips its size check, so a
-// socket that declares a huge packet and then sends nothing is waited on — and
-// the space put aside — before it has authenticated. With the cap the fixed
-// header alone is enough to refuse it.
+// Mochi's MaximumPacketSize defaults to 0, which skips its size check: it then
+// allocates the declared length before the body arrives and before the sender
+// has authenticated. With the cap the fixed header alone is enough to refuse.
 func TestBrokerRefusesOversizePacket(t *testing.T) {
 	h := NewAuthHook(credential.NewVerifier([]byte("test-secret-at-least-32-bytes-long!!")),
 		testACL("publisher"), NewRevocation(), discardLogger())
@@ -130,11 +130,12 @@ func TestBrokerRefusesOversizePacket(t *testing.T) {
 		t.Fatalf("write header: %v", err)
 	}
 	select {
-	case <-done: // refused on the header, nothing reserved
+	case err := <-done:
+		// The reason matters: any early return would satisfy a bare timing test.
+		if !errors.Is(err, packets.ErrPacketTooLarge) {
+			t.Errorf("refused for the wrong reason: %v", err)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the broker waited for a 200 MB body from an unauthenticated socket")
-	}
-	if got := srv.Options.Capabilities.MaximumPacketSize; got == 0 {
-		t.Error("MaximumPacketSize must be set, or mochi performs no size check at all")
 	}
 }
