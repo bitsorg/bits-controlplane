@@ -37,6 +37,12 @@ type AuthHook struct {
 	beforeRevokeRecheck func()
 }
 
+// maxSessionsPerNode bounds the client ids one node may hold at once. A host
+// runs a couple of clients, and a restart leaves the old session alive for the
+// expiry while the new one connects, so the limit is the steady count doubled
+// with room to spare — not a number that grows with the size of the fleet.
+const maxSessionsPerNode = 8
+
 // clientConn is who holds one mqtt client id. The connection itself identifies
 // the entry, so a stale disconnect can tell its own entry from a successor's.
 type clientConn struct {
@@ -131,6 +137,15 @@ func (h *AuthHook) OnConnectAuthenticate(cl *mqttbroker.Client, pk packets.Packe
 	// victim's will on a path with no ACL check, and re-registers the victim's
 	// subscriptions for the newcomer without checking those either.
 	h.mu.Lock()
+	// A node holding many sessions at once is either misbehaving or leaking
+	// one-shot clients; either way each costs a queue until the expiry runs out.
+	// Its own reconnect is not counted, since that replaces the entry it holds.
+	if _, taking := h.clients[cl.ID]; !taking && h.sessionsFor(node) >= maxSessionsPerNode {
+		h.mu.Unlock()
+		h.log.Warn("broker: connection rejected (too many sessions for this node)",
+			"client", cl.ID, "node", node, "limit", maxSessionsPerNode)
+		return false
+	}
 	prev, hadPrev := h.clients[cl.ID]
 	if hadPrev && prev.node != node {
 		h.mu.Unlock()
@@ -227,6 +242,17 @@ func (h *AuthHook) revoke(node string) error { return h.revoc.Revoke(node) }
 // the revoke command to drop. It hands back the connections themselves, not
 // their ids: an id the broker's registry no longer lists cannot be resolved
 // again, and that session would escape the revoke.
+// sessionsFor counts the client ids node holds. The caller holds h.mu.
+func (h *AuthHook) sessionsFor(node string) int {
+	n := 0
+	for _, held := range h.clients {
+		if held.node == node {
+			n++
+		}
+	}
+	return n
+}
+
 func (h *AuthHook) ClientsForNode(node string) []*mqttbroker.Client {
 	h.mu.RLock()
 	defer h.mu.RUnlock()

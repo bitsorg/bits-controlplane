@@ -5,6 +5,7 @@ package controlplane
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -619,4 +620,39 @@ func TestAuthRechecksRevokedWhileConnecting(t *testing.T) {
 			t.Errorf("the still-live predecessor must keep its binding, got %d entries", len(held))
 		}
 	})
+}
+
+// TestAuthCapsSessionsPerNode: one node held any number of client ids, each
+// able to queue messages until the session expiry ran out. The cap must still
+// let a node reconnect on an id it already holds — that replaces its own entry
+// rather than adding one, and refusing it would lock the node out for the whole
+// expiry after a restart.
+func TestAuthCapsSessionsPerNode(t *testing.T) {
+	secret := []byte("test-secret-at-least-32-bytes-long!!")
+	m := credential.NewMinter(secret)
+	tok, _, err := m.Mint("stratum1-a", credential.ScopeControl, "n1", time.Minute)
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	pk := packets.Packet{Connect: packets.ConnectParams{Password: []byte(tok)}}
+	h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), NewRevocation(), discardLogger())
+
+	connect := func(id string) bool {
+		cl := &mqttbroker.Client{}
+		cl.ID = id
+		return h.OnConnectAuthenticate(cl, pk)
+	}
+
+	for i := range maxSessionsPerNode {
+		if !connect(fmt.Sprintf("stratum1-a-%d", i)) {
+			t.Fatalf("connection %d must be admitted, below the cap", i)
+		}
+	}
+	if connect("stratum1-a-one-too-many") {
+		t.Errorf("a node must not hold more than %d sessions", maxSessionsPerNode)
+	}
+	// At the cap, reclaiming an id it already holds must still work.
+	if !connect("stratum1-a-0") {
+		t.Error("a node at the cap must still be able to reconnect on its own id")
+	}
 }
