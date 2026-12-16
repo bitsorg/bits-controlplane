@@ -138,4 +138,9 @@ func TestBrokerRefusesOversizePacket(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the broker waited for a 200 MB body from an unauthenticated socket")
 	}
+	// Senders size their payloads from the exported constant, so it must be the
+	// number the broker actually enforces.
+	if got := srv.Options.Capabilities.MaximumPacketSize; got != MaxPacketSize {
+		t.Errorf("the broker enforces %d, senders are told %d", got, MaxPacketSize)
+	}
 }

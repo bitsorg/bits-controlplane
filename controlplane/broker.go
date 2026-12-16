@@ -16,10 +16,16 @@ import (
 	"github.com/mochi-mqtt/server/v2/listeners"
 )
 
-// maxPacketSize bounds a single MQTT packet, header and topic included. Far
-// above this control plane's traffic, and the same order as the per-connection
-// write buffer mochi already allocates.
-const maxPacketSize = 256 << 10
+// MaxPacketSize bounds a single MQTT packet: fixed header, topic name and any
+// properties, not just the payload, so a sender's own budget is a little under
+// it. A sender that exceeds it is disconnected and has its last will published,
+// so a publisher with a variable-length field shortens that field before
+// marshalling, and marks it as shortened — cutting the encoded message instead
+// would deliver something the receiver cannot parse.
+//
+// Far above this control plane's traffic, and the same order as the
+// per-connection write buffer mochi already allocates.
+const MaxPacketSize = 256 << 10
 
 // StartBroker starts an in-process Mochi MQTT broker exposing a single
 // WebSocket listener, so the pull control plane runs ON Stratum 0 with no
@@ -29,7 +35,7 @@ const maxPacketSize = 256 << 10
 // With no authHook the listener is allow-all (dev/testbed); production passes a
 // token-auth hook. Caller must call the returned func on shutdown.
 //
-// Every packet is capped at maxPacketSize; a client that declares more has its
+// Every packet is capped at MaxPacketSize; a client that declares more has its
 // connection dropped (and its last will published), so the cap must stay above
 // the largest payload any rule here permits.
 //
@@ -46,7 +52,7 @@ func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, sessionE
 	// declared length before the body arrives and before the sender has
 	// authenticated. The budget covers topic and properties too, so the usable
 	// payload is a little under it.
-	caps.MaximumPacketSize = maxPacketSize
+	caps.MaximumPacketSize = MaxPacketSize
 	// Give the broker our logger, or it writes its own lines to stdout while the
 	// service writes to stderr.
 	server := mqttbroker.New(&mqttbroker.Options{
