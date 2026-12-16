@@ -35,7 +35,7 @@ func TestBrokerExpiresKeptSession(t *testing.T) {
 	dropKept := func(t *testing.T, expiry uint32, d time.Duration) (released, swept bool) {
 		t.Helper()
 		h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), NewRevocation(), discardLogger())
-		stop, srv, err := StartBroker("127.0.0.1:0", nil, h, expiry, discardLogger())
+		stop, srv, err := StartBroker("127.0.0.1:0", nil, h, expiry, 64, discardLogger())
 		if err != nil {
 			t.Fatalf("start broker: %v", err)
 		}
@@ -103,7 +103,7 @@ func TestBrokerExpiresKeptSession(t *testing.T) {
 func TestBrokerRefusesOversizePacket(t *testing.T) {
 	h := NewAuthHook(credential.NewVerifier([]byte("test-secret-at-least-32-bytes-long!!")),
 		testACL("publisher"), NewRevocation(), discardLogger())
-	stop, srv, err := StartBroker("127.0.0.1:0", nil, h, 60, discardLogger())
+	stop, srv, err := StartBroker("127.0.0.1:0", nil, h, 60, 64, discardLogger())
 	if err != nil {
 		t.Fatalf("start broker: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestBrokerRefusesOversizePacket(t *testing.T) {
 func TestBrokerBoundsSessionCost(t *testing.T) {
 	h := NewAuthHook(credential.NewVerifier([]byte("test-secret-at-least-32-bytes-long!!")),
 		testACL("publisher"), NewRevocation(), discardLogger())
-	stop, srv, err := StartBroker("127.0.0.1:0", nil, h, 60, discardLogger())
+	stop, srv, err := StartBroker("127.0.0.1:0", nil, h, 60, 64, discardLogger())
 	if err != nil {
 		t.Fatalf("start broker: %v", err)
 	}

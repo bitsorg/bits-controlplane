@@ -47,13 +47,16 @@ const MaxPacketSize = 256 << 10
 // connection dropped (and its last will published), so the cap must stay above
 // the largest payload any rule here permits.
 //
+// maxConnections bounds both the open sockets on the listener and the clients
+// the broker will authenticate.
+//
 // sessionExpiry is how many seconds a session outlives its socket. Mochi's own
 // default is MaxUint32, under which nothing is ever expired: a dropped session
 // keeps its client id, its subscriptions and its queued messages for the life of
 // the process, and OnClientExpired never fires. It is a ceiling too — a v5
 // client asking for longer is clamped to it.
 func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, sessionExpiry uint32,
-	log *slog.Logger) (func(), *mqttbroker.Server, error) {
+	maxConnections int64, log *slog.Logger) (func(), *mqttbroker.Server, error) {
 	caps := mqttbroker.NewDefaultServerCapabilities()
 	caps.MaximumSessionExpiryInterval = sessionExpiry
 	// Mochi defaults this to 0, which skips its size check, and it allocates the
@@ -65,6 +68,9 @@ func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, sessionE
 	// QoS-1 messages of up to MaxPacketSize, so the default is a 2 GiB ceiling
 	// per session; MaximumClientWritesPending is a channel of that many packet
 	// pointers allocated per connection, 64 KiB before any traffic.
+	// Counts authenticated clients only, so connGuard bounds the sockets that
+	// never get that far; both take the same number.
+	caps.MaximumClients = maxConnections
 	caps.MaximumInflight = maxInflight
 	caps.MaximumClientWritesPending = maxWritesPending
 	// Give the broker our logger, or it writes its own lines to stdout while the
@@ -84,7 +90,11 @@ func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, sessionE
 	if err := server.AddHook(&expirySweep{srv: server}, nil); err != nil {
 		return nil, nil, err
 	}
-	ws := listeners.NewWebsocket(listeners.Config{ID: "cp-ws", Address: wsAddr, TLSConfig: tlsCfg})
+	ws := &connGuard{
+		Listener: listeners.NewWebsocket(listeners.Config{
+			ID: "cp-ws", Address: wsAddr, TLSConfig: tlsCfg}),
+		max: maxConnections, deadline: connectDeadline, log: log,
+	}
 	if err := server.AddListener(ws); err != nil {
 		return nil, nil, err
 	}
@@ -98,7 +108,7 @@ func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, sessionE
 		scheme = "wss"
 	}
 	log.Info("embedded MQTT broker started", "transport", scheme, "ws_addr", wsAddr,
-		"session_expiry_s", sessionExpiry)
+		"session_expiry_s", sessionExpiry, "max_connections", maxConnections)
 	return func() { _ = server.Close() }, server, nil
 }
 

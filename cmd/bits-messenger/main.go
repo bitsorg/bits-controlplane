@@ -39,6 +39,12 @@ const masterNode = "bits-admin"
 // which for a host that vanishes without closing is about 1.5 keepalives later.
 const defaultSessionExpiry = 900
 
+// defaultMaxConnections bounds the open connections on the broker listener and
+// the clients it will authenticate. Sized for a fleet of elastic build hosts
+// plus a little infrastructure, doubled for the overlap while a restarted
+// host's previous session is still expiring.
+const defaultMaxConnections = 512
+
 // collectorNode is the name vmreceiver is expected to enrol under. It is not a
 // default: naming a collector grants cross-host metrics reads, and it would
 // silently demote a host that already answers to this name, so --collector has
@@ -87,6 +93,14 @@ func main() {
 	collector := flag.String("collector", env("BITS_MESSENGER_COLLECTOR", ""),
 		"Control-plane identity of vmreceiver, conventionally "+collectorNode+". "+
 			"Unset leaves the cross-host metrics filter closed to everyone")
+	connDefault, err := envUint("BITS_MESSENGER_MAX_CONNECTIONS", defaultMaxConnections)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	maxConnections := flag.Uint64("max-connections", connDefault,
+		"Open connections allowed on the broker listener, and clients it will "+
+			"authenticate; scales with the fleet, not with one host")
 	expiryDefault, err := envUint("BITS_MESSENGER_SESSION_EXPIRY", defaultSessionExpiry)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -100,14 +114,14 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	if err := run(*site, *wsAddr, *tlsCert, *tlsKey, *controlAddr, *tokensPath, *revokedPath,
-		*master, *collector, *sessionExpiry, log); err != nil {
+		*master, *collector, *sessionExpiry, *maxConnections, log); err != nil {
 		log.Error("bits-messenger", "error", err)
 		os.Exit(1)
 	}
 }
 
 func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, master, collector string,
-	sessionExpiry uint64, log *slog.Logger) error {
+	sessionExpiry, maxConnections uint64, log *slog.Logger) error {
 
 	// The site id goes into every topic, so it has to be a legal segment. It is
 	// refused rather than defaulted: a default would put a testbed and the
@@ -128,6 +142,11 @@ func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, ma
 	// itself would wrap to zero, which keeps no session at all.
 	if sessionExpiry > math.MaxUint32 {
 		return fmt.Errorf("session expiry %d is out of range (max %d)", sessionExpiry, uint32(math.MaxUint32))
+	}
+	// Zero would refuse every connection; the ceiling keeps the signed field it
+	// lands in from wrapping negative, which would do the same.
+	if maxConnections == 0 || maxConnections > math.MaxInt64 {
+		return fmt.Errorf("max connections %d is out of range (1..%d)", maxConnections, int64(math.MaxInt64))
 	}
 	// The collector is optional: with none, no node may read across hosts. With
 	// one, it must not be the master, which would give the metrics path
@@ -183,7 +202,7 @@ func run(site, wsAddr, tlsCert, tlsKey, controlAddr, tokensPath, revokedPath, ma
 	} else if cerr := l.Close(); cerr != nil {
 		return fmt.Errorf("probing %s: %w", wsAddr, cerr)
 	}
-	closeBroker, srv, err := controlplane.StartBroker(wsAddr, tlsCfg, hook, uint32(sessionExpiry), log)
+	closeBroker, srv, err := controlplane.StartBroker(wsAddr, tlsCfg, hook, uint32(sessionExpiry), int64(maxConnections), log)
 	if err != nil {
 		return fmt.Errorf("starting the broker: %w", err)
 	}
