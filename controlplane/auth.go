@@ -107,6 +107,12 @@ func (h *AuthHook) willAllowed(node, topic string) bool {
 	return h.acl(node, topic, true)
 }
 
+// testHookBeforeRevokeRecheck runs between the client-id binding and the second
+// revoked check, and is nil outside tests. It exists so the window this check
+// closes can be hit deterministically: a hook that revokes here stands in for a
+// revoke that set its flag and read the clients map a moment too early.
+var testHookBeforeRevokeRecheck func()
+
 func (h *AuthHook) OnConnectAuthenticate(cl *mqttbroker.Client, pk packets.Packet) bool {
 	node, ok := h.authNode(string(pk.Connect.Password))
 	if !ok {
@@ -134,6 +140,20 @@ func (h *AuthHook) OnConnectAuthenticate(cl *mqttbroker.Client, pk packets.Packe
 		return false
 	}
 	h.clients[cl.ID] = clientConn{node: node, cl: cl}
+	if testHookBeforeRevokeRecheck != nil {
+		testHookBeforeRevokeRecheck()
+	}
+	// A revoke that began after authNode's check set its flag and then read this
+	// map before this entry was in it, so it disconnected nothing. Test again,
+	// now that a revoke would find us. Nothing ends an open session when its
+	// token expires, so a revoke missed here would never take effect.
+	if h.revoc.IsRevoked(node) {
+		delete(h.clients, cl.ID)
+		h.mu.Unlock()
+		h.log.Warn("broker: connection rejected (revoked while connecting)",
+			"client", cl.ID, "node", node)
+		return false
+	}
 	h.mu.Unlock()
 	// Stash the TOKEN-VERIFIED node on the client connection object itself, so
 	// authorization is tied to the connection's own lifetime. This overwrites

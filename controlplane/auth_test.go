@@ -569,3 +569,32 @@ func TestAuthRequiresControlScope(t *testing.T) {
 		}
 	}
 }
+
+// TestAuthRechecksRevokedWhileConnecting drives the race M1 describes: the
+// revoke's flag goes up after authNode has looked, and its pass over the
+// clients map happens before this connection is in it. Without the second check
+// the session is admitted and, since no session ends at token expiry, it would
+// outlive the revocation indefinitely.
+func TestAuthRechecksRevokedWhileConnecting(t *testing.T) {
+	secret := []byte("test-secret-at-least-32-bytes-long!!")
+	m := credential.NewMinter(secret)
+	tok, _, err := m.Mint("stratum1-a", "control", "n1", time.Minute)
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	revoc := NewRevocation()
+	h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), revoc, discardLogger())
+
+	testHookBeforeRevokeRecheck = func() { _ = revoc.Revoke("stratum1-a") }
+	defer func() { testHookBeforeRevokeRecheck = nil }()
+
+	cl := &mqttbroker.Client{}
+	cl.ID = "stratum1-a"
+	pk := packets.Packet{Connect: packets.ConnectParams{Password: []byte(tok)}}
+	if h.OnConnectAuthenticate(cl, pk) {
+		t.Error("a node revoked during its own CONNECT must not be admitted")
+	}
+	if n := len(h.ClientsForNode("stratum1-a")); n != 0 {
+		t.Errorf("the refused connection must leave no client-id binding, found %d", n)
+	}
+}
