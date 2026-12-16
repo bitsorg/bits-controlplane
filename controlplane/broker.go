@@ -16,6 +16,14 @@ import (
 	"github.com/mochi-mqtt/server/v2/listeners"
 )
 
+// maxInflight bounds the QoS-1 messages one kept session may hold, and
+// maxWritesPending the packets queued for one connection. Together with
+// MaxPacketSize they set what a single session can cost: 1024 × 256 KiB.
+const (
+	maxInflight      = 1024
+	maxWritesPending = 1024
+)
+
 // MaxPacketSize bounds a single MQTT packet: fixed header, topic name and any
 // properties, not just the payload, so a sender's own budget is a little under
 // it. A sender that exceeds it is disconnected and has its last will published,
@@ -53,6 +61,12 @@ func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, sessionE
 	// authenticated. The budget covers topic and properties too, so the usable
 	// payload is a little under it.
 	caps.MaximumPacketSize = MaxPacketSize
+	// Mochi's defaults are 8192 each. A kept session may hold MaximumInflight
+	// QoS-1 messages of up to MaxPacketSize, so the default is a 2 GiB ceiling
+	// per session; MaximumClientWritesPending is a channel of that many packet
+	// pointers allocated per connection, 64 KiB before any traffic.
+	caps.MaximumInflight = maxInflight
+	caps.MaximumClientWritesPending = maxWritesPending
 	// Give the broker our logger, or it writes its own lines to stdout while the
 	// service writes to stderr.
 	server := mqttbroker.New(&mqttbroker.Options{

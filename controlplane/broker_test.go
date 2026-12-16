@@ -144,3 +144,23 @@ func TestBrokerRefusesOversizePacket(t *testing.T) {
 		t.Errorf("the broker enforces %d, senders are told %d", got, MaxPacketSize)
 	}
 }
+
+// TestBrokerBoundsSessionCost pins the two capabilities that decide what one
+// session and one connection can cost. Mochi defaults both to 8192, which with
+// the packet cap is a 2 GiB ceiling per kept session and 64 KiB of channel per
+// connection before anything is published.
+func TestBrokerBoundsSessionCost(t *testing.T) {
+	h := NewAuthHook(credential.NewVerifier([]byte("test-secret-at-least-32-bytes-long!!")),
+		testACL("publisher"), NewRevocation(), discardLogger())
+	stop, srv, err := StartBroker("127.0.0.1:0", nil, h, 60, discardLogger())
+	if err != nil {
+		t.Fatalf("start broker: %v", err)
+	}
+	defer stop()
+	if got := srv.Options.Capabilities.MaximumInflight; got != maxInflight {
+		t.Errorf("MaximumInflight=%d, want %d", got, maxInflight)
+	}
+	if got := srv.Options.Capabilities.MaximumClientWritesPending; got != maxWritesPending {
+		t.Errorf("MaximumClientWritesPending=%d, want %d", got, maxWritesPending)
+	}
+}
