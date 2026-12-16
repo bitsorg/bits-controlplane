@@ -217,3 +217,24 @@ func TestStartControlTLSRefusesInvalidConfig(t *testing.T) {
 		t.Error("nothing must be opened when the config is refused")
 	}
 }
+
+// TestControlServerTimeouts pins the control listener's timeouts. Showing the
+// effect would need a live TLS listener and a client that dribbles a body, so
+// this pins the configuration instead: with no read timeout such a request
+// holds its connection indefinitely, and the rate limiter counts requests
+// rather than open connections.
+func TestControlServerTimeouts(t *testing.T) {
+	s := newControlServer(http.NewServeMux(), nil)
+	for _, tc := range []struct {
+		name string
+		got  time.Duration
+	}{
+		{"ReadHeaderTimeout", s.ReadHeaderTimeout},
+		{"ReadTimeout", s.ReadTimeout},
+		{"WriteTimeout", s.WriteTimeout},
+	} {
+		if tc.got <= 0 {
+			t.Errorf("%s must be set, or a slow request holds a connection for ever", tc.name)
+		}
+	}
+}

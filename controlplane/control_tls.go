@@ -55,6 +55,22 @@ func (c ControlTLSConfig) Validate() error {
 	return nil
 }
 
+// newControlServer builds the control listener's HTTP server. ReadTimeout and
+// WriteTimeout matter as much as the header timeout here: the bodies are small
+// JSON, and without them a request that dribbles its body holds a connection
+// for as long as it likes. The rate limiter does not help — it counts requests,
+// not connections held open.
+func newControlServer(h http.Handler, tlsCfg *tls.Config) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
 // StartControlTLS serves the security-sensitive control endpoints over HTTPS so
 // the bearer token returned at enrollment never travels in plaintext:
 //
@@ -84,12 +100,7 @@ func StartControlTLS(c ControlTLSConfig) (func(), error) {
 	mux.Handle("/control/unrevoke", adminOnly(c.Verifier, c.AdminNode,
 		RevokeHandler(c.Revocation, c.Hook, c.Broker, c.AdminNode, c.Logger, true)))
 
-	httpSrv := &http.Server{
-		Handler:           mux,
-		TLSConfig:         c.TLSConfig,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	httpSrv := newControlServer(mux, c.TLSConfig)
 	ln, err := net.Listen("tcp", c.Addr)
 	if err != nil {
 		return nil, err
