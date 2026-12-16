@@ -33,6 +33,11 @@ func StartBroker(wsAddr string, tlsCfg *tls.Config, authHook *AuthHook, sessionE
 	log *slog.Logger) (func(), *mqttbroker.Server, error) {
 	caps := mqttbroker.NewDefaultServerCapabilities()
 	caps.MaximumSessionExpiryInterval = sessionExpiry
+	// Mochi defaults this to 0, which skips its size check entirely, so an
+	// unauthenticated socket can declare a huge packet and have the memory put
+	// aside before it sends a byte or presents a token. 256 KiB is far above
+	// anything this control plane carries.
+	caps.MaximumPacketSize = 256 << 10
 	// Give the broker our logger, or it writes its own lines to stdout while the
 	// service writes to stderr.
 	server := mqttbroker.New(&mqttbroker.Options{

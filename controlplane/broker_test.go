@@ -6,6 +6,7 @@ package controlplane
 import (
 	"bytes"
 	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -91,5 +92,49 @@ func TestBrokerExpiresKeptSession(t *testing.T) {
 	// And the default mochi would have used keeps it indefinitely.
 	if released, _ := dropKept(t, ^uint32(0), 2*time.Second); released {
 		t.Error("with MaxUint32 nothing should be released: the test is not measuring the capability")
+	}
+}
+
+// TestBrokerRefusesOversizePacket pins the other capability StartBroker sets.
+// Mochi's MaximumPacketSize defaults to 0, which skips its size check, so a
+// socket that declares a huge packet and then sends nothing is waited on — and
+// the space put aside — before it has authenticated. With the cap the fixed
+// header alone is enough to refuse it.
+func TestBrokerRefusesOversizePacket(t *testing.T) {
+	h := NewAuthHook(credential.NewVerifier([]byte("test-secret-at-least-32-bytes-long!!")),
+		testACL("publisher"), NewRevocation(), discardLogger())
+	stop, srv, err := StartBroker("127.0.0.1:0", nil, h, 60, discardLogger())
+	if err != nil {
+		t.Fatalf("start broker: %v", err)
+	}
+	defer stop()
+
+	// A CONNECT fixed header declaring 200 MB, with no body to follow.
+	hdr := []byte{byte(packets.Connect) << 4}
+	for n := 200 * 1024 * 1024; ; n >>= 7 {
+		if n < 0x80 {
+			hdr = append(hdr, byte(n))
+			break
+		}
+		hdr = append(hdr, byte(n&0x7f|0x80))
+	}
+
+	srvConn, clConn := net.Pipe()
+	// Closed before the broker stops (defers run last-in-first-out): without the
+	// cap EstablishConnection is still blocked on the body, and stop() would
+	// wait for it, hanging the binary instead of failing this test.
+	defer func() { _ = clConn.Close() }()
+	done := make(chan error, 1)
+	go func() { done <- srv.EstablishConnection("test", srvConn) }()
+	if _, err := clConn.Write(hdr); err != nil {
+		t.Fatalf("write header: %v", err)
+	}
+	select {
+	case <-done: // refused on the header, nothing reserved
+	case <-time.After(3 * time.Second):
+		t.Fatal("the broker waited for a 200 MB body from an unauthenticated socket")
+	}
+	if got := srv.Options.Capabilities.MaximumPacketSize; got == 0 {
+		t.Error("MaximumPacketSize must be set, or mochi performs no size check at all")
 	}
 }
