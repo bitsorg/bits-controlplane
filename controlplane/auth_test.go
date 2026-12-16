@@ -563,31 +563,60 @@ func TestAuthRequiresControlScope(t *testing.T) {
 	}
 }
 
-// TestAuthRechecksRevokedWhileConnecting drives the race M1 describes: the
+// TestAuthRechecksRevokedWhileConnecting drives the window M1 describes: the
 // revoke's flag goes up after authNode has looked, and its pass over the
 // clients map happens before this connection is in it. Without the second check
-// the session is admitted and, since no session ends at token expiry, it would
+// the session is admitted, and since no session ends at token expiry it would
 // outlive the revocation indefinitely.
+//
+// The second case is the one a naive rollback gets wrong. Mochi stops a
+// superseded client only AFTER this hook returns, so when the same node
+// reconnects on an id it already holds and is refused here, the earlier
+// connection is still live: deleting the binding outright would leave a live
+// session unbound and claimable by another node.
 func TestAuthRechecksRevokedWhileConnecting(t *testing.T) {
 	secret := []byte("test-secret-at-least-32-bytes-long!!")
 	m := credential.NewMinter(secret)
-	tok, _, err := m.Mint("stratum1-a", "control", "n1", time.Minute)
+	tok, _, err := m.Mint("stratum1-a", credential.ScopeControl, "n1", time.Minute)
 	if err != nil {
 		t.Fatalf("mint: %v", err)
 	}
-	revoc := NewRevocation()
-	h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), revoc, discardLogger())
-
-	testHookBeforeRevokeRecheck = func() { _ = revoc.Revoke("stratum1-a") }
-	defer func() { testHookBeforeRevokeRecheck = nil }()
-
-	cl := &mqttbroker.Client{}
-	cl.ID = "stratum1-a"
 	pk := packets.Packet{Connect: packets.ConnectParams{Password: []byte(tok)}}
-	if h.OnConnectAuthenticate(cl, pk) {
-		t.Error("a node revoked during its own CONNECT must not be admitted")
-	}
-	if n := len(h.ClientsForNode("stratum1-a")); n != 0 {
-		t.Errorf("the refused connection must leave no client-id binding, found %d", n)
-	}
+
+	t.Run("no predecessor", func(t *testing.T) {
+		revoc := NewRevocation()
+		h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), revoc, discardLogger())
+		h.beforeRevokeRecheck = func() { _ = revoc.Revoke("stratum1-a") }
+
+		cl := &mqttbroker.Client{}
+		cl.ID = "stratum1-a"
+		if h.OnConnectAuthenticate(cl, pk) {
+			t.Error("a node revoked during its own CONNECT must not be admitted")
+		}
+		if n := len(h.ClientsForNode("stratum1-a")); n != 0 {
+			t.Errorf("the refused connection must leave no binding, found %d", n)
+		}
+	})
+
+	t.Run("takeover keeps the predecessor bound", func(t *testing.T) {
+		revoc := NewRevocation()
+		h := NewAuthHook(credential.NewVerifier(secret), testACL("publisher"), revoc, discardLogger())
+
+		first := &mqttbroker.Client{}
+		first.ID = "stratum1-a"
+		if !h.OnConnectAuthenticate(first, pk) {
+			t.Fatal("the first connection must be admitted")
+		}
+		h.beforeRevokeRecheck = func() { _ = revoc.Revoke("stratum1-a") }
+
+		second := &mqttbroker.Client{}
+		second.ID = "stratum1-a"
+		if h.OnConnectAuthenticate(second, pk) {
+			t.Error("the takeover must be refused once the node is revoked")
+		}
+		held := h.ClientsForNode("stratum1-a")
+		if len(held) != 1 || held[0] != first {
+			t.Errorf("the still-live predecessor must keep its binding, got %d entries", len(held))
+		}
+	})
 }

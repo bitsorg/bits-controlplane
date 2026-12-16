@@ -30,6 +30,11 @@ type AuthHook struct {
 	mu      sync.RWMutex
 	clients map[string]clientConn // mqtt client-id -> the connection holding it
 	revoc   *Revocation           // shared revocation denylist
+
+	// beforeRevokeRecheck runs between binding the client id and the second
+	// revoked check, and is set only by tests on their own hook, so the window
+	// that check closes can be hit deterministically rather than raced for.
+	beforeRevokeRecheck func()
 }
 
 // clientConn is who holds one mqtt client id. The connection itself identifies
@@ -106,12 +111,6 @@ func (h *AuthHook) willAllowed(node, topic string) bool {
 	return h.acl(node, topic, true)
 }
 
-// testHookBeforeRevokeRecheck runs between the client-id binding and the second
-// revoked check, and is nil outside tests. It exists so the window this check
-// closes can be hit deterministically: a hook that revokes here stands in for a
-// revoke that set its flag and read the clients map a moment too early.
-var testHookBeforeRevokeRecheck func()
-
 func (h *AuthHook) OnConnectAuthenticate(cl *mqttbroker.Client, pk packets.Packet) bool {
 	node, ok := h.authNode(string(pk.Connect.Password))
 	if !ok {
@@ -132,28 +131,46 @@ func (h *AuthHook) OnConnectAuthenticate(cl *mqttbroker.Client, pk packets.Packe
 	// victim's will on a path with no ACL check, and re-registers the victim's
 	// subscriptions for the newcomer without checking those either.
 	h.mu.Lock()
-	if held, ok := h.clients[cl.ID]; ok && held.node != node {
+	prev, hadPrev := h.clients[cl.ID]
+	if hadPrev && prev.node != node {
 		h.mu.Unlock()
 		h.log.Warn("broker: connection rejected (client id held by another node)",
-			"client", cl.ID, "node", node, "held_by", held.node)
+			"client", cl.ID, "node", node, "held_by", prev.node)
 		return false
 	}
 	h.clients[cl.ID] = clientConn{node: node, cl: cl}
-	if testHookBeforeRevokeRecheck != nil {
-		testHookBeforeRevokeRecheck()
+	h.mu.Unlock()
+
+	if h.beforeRevokeRecheck != nil {
+		h.beforeRevokeRecheck()
 	}
-	// A revoke that began after authNode's check set its flag and then read this
-	// map before this entry was in it, so it disconnected nothing. Test again,
-	// now that a revoke would find us. Nothing ends an open session when its
-	// token expires, so a revoke missed here would never take effect.
+	// A revoke that began after authNode's check set its flag and then read the
+	// clients map before this entry was in it, so it disconnected nothing.
+	// Checked again here: either the revoke's pass saw this entry, or its flag
+	// was already up when we look. Nothing closes a session when its token
+	// expires, so a revoke missed here would never take effect.
+	//
+	// Outside the lock on purpose: Revoke holds its own lock across an fsync,
+	// and waiting for that while holding h.mu would stall every connect and
+	// disconnect in the broker.
 	if h.revoc.IsRevoked(node) {
-		delete(h.clients, cl.ID)
+		h.mu.Lock()
+		// Only this connection's own entry, and a predecessor goes back: mochi
+		// stops a superseded client AFTER this hook, so on a takeover by the
+		// same node the earlier connection may still be live, and leaving its id
+		// unbound would let another node claim it.
+		if held, ok := h.clients[cl.ID]; ok && held.cl == cl {
+			if hadPrev {
+				h.clients[cl.ID] = prev
+			} else {
+				delete(h.clients, cl.ID)
+			}
+		}
 		h.mu.Unlock()
 		h.log.Warn("broker: connection rejected (revoked while connecting)",
 			"client", cl.ID, "node", node)
 		return false
 	}
-	h.mu.Unlock()
 	// Stash the TOKEN-VERIFIED node on the client connection object itself, so
 	// authorization is tied to the connection's own lifetime. This overwrites
 	// any client-supplied CONNECT username (which is untrusted) with the node
